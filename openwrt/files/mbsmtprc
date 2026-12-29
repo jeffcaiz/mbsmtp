@@ -2,7 +2,8 @@
 # Supported commands:
 #   defaults
 #   account <name> [:<parent>]
-#   host, port, timeout, domain
+#   host, port, timeout, domain, max_size (bytes)
+#   security plain|starttls|tls (25|587|465), allow_insecure_auth (default off)
 #   tls, tls_starttls, tls_trust_file, tls_certcheck, tls_host_override
 #   auth (off|on|plain|login), user, password, passwordeval, password_file, from
 # Comments start with '#'; arguments may be double-quoted; 'key=value' also works.
@@ -18,10 +19,10 @@ defaults
 # Default account used by sendmail/msmtp calls that do not pass --host:
 # account default
 #     host smtp.example.com
-#     port 587
-#     tls on
-#     tls_starttls on
+#     security starttls
 #     auth on
 #     user sender@example.com
-#     passwordeval cat /etc/mbsmtp.password
+#     password_file /etc/mbsmtp.password
 #     from sender@example.com
+
+# Verify with mbsmtp -P, then mbsmtp --check (no message sent).

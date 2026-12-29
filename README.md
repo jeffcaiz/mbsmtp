@@ -1,10 +1,49 @@
 # mbsmtp
 
-Tiny SMTP-over-TLS client for embedded Linux and OpenWrt, built on mbedTLS.
+**0.5.0 · SMTP delivery for OpenWrt and embedded Linux**
 
-`mbsmtp` is a minimal command-line SMTP sender designed for routers and
-resource-constrained Linux systems. It links dynamically against the system
-mbedTLS and libc, keeping the binary and dependency footprint small.
+Use `mbsmtp` for router alerts, cron reports and applications that invoke
+`sendmail`. One process submits one message to a relay, reports a sysexits
+status and exits. The runtime uses libc and mbedTLS.
+
+## Configure, check, send
+
+Example `/etc/mbsmtprc` for authenticated submission. Use your relay's hostname
+and keep the password in a separate file readable only by the sending user.
+
+```ini
+account default
+host smtp.example.com
+security starttls
+auth on
+user router@example.com
+password_file /etc/mbsmtp.password
+from router@example.com
+```
+
+```sh
+mbsmtp -P
+mbsmtp --check
+mbsmtp --subject="WAN recovered" --body="Link is up" ops@example.com
+```
+
+- `-P` / `--pretend` resolves the account, loaded configuration files, security
+  mode, port, password source and size limit. It warns about plaintext AUTH
+  and disabled certificate verification. It never connects, reads the message
+  or runs a password command. A successful preview can still show a policy warning.
+- `--check` tests name resolution, TCP, SMTP greeting, EHLO, configured TLS
+  and configured AUTH. It uses real credentials when authentication is enabled.
+  No MAIL, RCPT or DATA is sent. Success confirms the connection and configured
+  login only. Relay permissions and final delivery require a real message.
+  Use `mbsmtp --check -a work` to test a named account or
+  `mbsmtp --check --host=smtp.example.com --security=tls` for a direct TLS check.
+- **Upgrading from 0.3.0**: plaintext AUTH now fails with exit 78 by default.
+  Select `--security=starttls` or `--security=tls`. Unauthenticated LAN relays
+  continue to work. Automatic AUTH requires an advertised PLAIN or LOGIN
+  mechanism. Invalid recipient lists and invalid account inheritance now fail
+  before connecting.
+
+## Message modes
 
 It offers two message modes:
 
@@ -85,7 +124,7 @@ Classic one-liner (legacy aliases work out of the box; `--body` triggers compose
 ```sh
 mbsmtp \
   --server smtp.example.com:587 --starttls \
-  --user sender@example.com --password 'app-password' \
+  --user sender@example.com --password-file /etc/mbsmtp.password \
   --from sender@example.com --to admin@example.com \
   --subject "Storage alert" \
   --body "eMMC Life Time A reached 75%"
@@ -96,7 +135,7 @@ encoded automatically in compose mode):
 
 ```sh
 mbsmtp --mode=compose \
-  --host=smtp.example.com --port=587 --tls=on --tls-starttls=on \
+  --host=smtp.example.com --security=starttls \
   --user=sender@example.com --password-file=/etc/mbsmtp.password \
   --from=sender@example.com --to=admin@example.com --to=ops@example.com \
   --subject="存储告警" --body="eMMC Life Time A reached 75%"
@@ -150,12 +189,21 @@ printf 'To: ops@example.com\nSubject: HW notice\n\nFan replaced\n' |
   mbsmtp --host=192.168.1.10 --port=25 --auth=off -t
 ```
 
-Security note: over plaintext (`tls=off`), if you enable AUTH PLAIN or LOGIN,
-credentials are sent as base64-encoded cleartext on the wire. Use plaintext for
-trusted LAN relays (`auth=off`), and TLS/STARTTLS whenever authenticating over
-untrusted networks.
+For an exceptional legacy setup, `--allow-insecure-auth` or
+`allow_insecure_auth on` permits plaintext AUTH. Anyone able to observe this
+connection can read the password. Prefer TLS with certificate checking.
 
-### Port and TLS defaults
+### Security modes and ports
+
+| CLI | Configuration | Connection | Default port |
+| --- | --- | --- | --- |
+| `--security=plain` | `security plain` | Plain SMTP | 25 |
+| `--security=starttls` | `security starttls` | Upgrade after EHLO | 587 |
+| `--security=tls` | `security tls` | TLS before greeting | 465 |
+
+Explicit ports always win. Prefer one syntax per account. The older flags
+are still supported with their original defaults. The compiled default is
+plaintext, while the OpenWrt sample configuration enables STARTTLS.
 
 | Condition | `tls` | Default port |
 | --- | --- | --- |
@@ -174,7 +222,7 @@ lines override earlier sources. If none is set, `mbsmtp` prompts on `/dev/tty`
 when available, otherwise exits non-zero (78 `EX_CONFIG`).
 
 `--password-stdin` is **not** usable in `sendmail` mode (stdin carries the
-message), nor together with `--body-file=-`. Multiple CLI password options
+message), nor together with `--body-file=-`. It works with `--check`. Multiple CLI password options
 together fail with `EX_USAGE` (64).
 
 ## Configuration file
@@ -190,9 +238,14 @@ Account selection:
 4. CLI options override account settings. `--host` bypasses config files
    completely (and is mutually exclusive with `-a`).
 
+Each file starts at the default account. An account can inherit from one
+previously defined account. Unknown parents, multiple parents and unreadable
+configuration files are errors. Only missing optional files are skipped.
+
 Syntax: `#` comments, blank lines, `key argument` (optionally double-quoted) or
 `key=value`. Boolean values accept `on`/`off` (bare key = `on`). Supported keys:
-`defaults`, `account <name> [:<parent>]`, `host`, `port`, `timeout` (seconds
+`defaults`, `account <name> [:<parent>]`, `host`, `port`, `security`,
+`allow_insecure_auth`, `max_size`, `timeout` (seconds
 1–86400), `domain` (EHLO argument), `tls`, `tls_starttls`, `tls_trust_file` (path
 or `system`), `tls_certcheck`, `tls_host_override`, `auth` (`on`/`off`/`plain`/`login`),
 `user`, `password`, `passwordeval`, `password_file`, `password_stdin`, `from`
@@ -231,11 +284,29 @@ configured via `--host`, `-a`, or config.
 - `compose` mode: builds `Subject` (RFC 2047 for UTF-8), `To`, `From`,
   `Content-Type: text/plain; charset=utf-8`, and `text/plain` body; uses the same
   CRLF/dot-stuffing, auto `Date`/`Message-ID`, and SMTP state machine.
-- Envelope sender priority (both modes): CLI `-f`/`--from` > config `from` (with
-  `%F` substitution) > `From:` header (sendmail mode; `--read-envelope-from`
-  explicit too) > `EMAIL` env > `USER@domain`.
+- Envelope sender priority (both modes): CLI `-f`/`--from` > explicit
+  `--read-envelope-from` > config `from` (with
+  `%F` substitution) > `From:` header (sendmail mode) > `EMAIL` env > `USER@domain`.
 - `BODY=8BITMIME` added when server advertises `8BITMIME`. Bodies are not
   re-encoded to Base64/QP. SMTPUTF8 is not supported (envelope addresses ASCII).
+
+### Delivery and resource limits
+
+- Addresses may be local names or ASCII dot-atom mailboxes with DNS-style
+  domains. Quoted display names and nested comments are supported. Groups,
+  quoted local parts and domain literals are outside this subset.
+- If any RCPT is refused the transaction stops before DATA for all recipients.
+  The client has no automatic retry. A disconnect after DATA and before the
+  final reply leaves delivery uncertain.
+- `--max-size=BYTES` or `max_size` limits input to 1–33554432 bytes (default
+  32 MiB). This counts the full sendmail input or just the compose body.
+  Use a lower value such as `max_size 1048576` for small router alerts.
+  Headers are limited to 256 KiB and 1024 fields. Up to 1024 distinct
+  recipients are accepted.
+- The client validates input before connecting, keeps one normalized input
+  buffer and sends the body in 8 KiB chunks. Memory still scales with input
+  size. The input limit does not bound total process memory.
+- A missing Message-ID uses 16 random bytes from `/dev/urandom`.
 
 ## Exit codes (`<sysexits.h>`)
 
@@ -261,7 +332,9 @@ DATA (a subsequent `QUIT` failure does not change delivery status).
   `-O option=value`, `-ox value`, and `-o...` options.
 - `-v` / `--verbose` (and `-d`/`--debug`) redact credentials in SMTP logs.
 - `--timeout` takes positive integer seconds (1–86400, default 30); `off` is
-  not supported so unattended scripts cannot block forever.
+  unsupported. The timeout covers TCP connect, TLS handshake, each write and
+  each complete SMTP reply, including multiline replies. It is not an overall
+  deadline. Resolver and stdin waits are separate.
 
 ## Dependencies
 
@@ -277,6 +350,24 @@ DATA (a subsequent `QUIT` failure does not change delivery status).
 make
 ```
 
+## Regression tests
+
+```sh
+make test
+make test-asan
+make test-ubsan
+```
+
+Test builds use a temporary home and system config. Python 3.8+ runs the
+loopback SMTP server and OpenSSL generates a disposable certificate. These
+tools are only needed on the development machine. GitHub Actions runs all
+three targets before building either package format.
+
+The entry point in `src/main.c` coordinates CLI parsing, configuration,
+message preparation, credential lookup and SMTP delivery. `src/address.c`
+handles mailbox lists, `src/message.c` owns the input and headers,
+`src/smtp.c` owns the SMTP conversation and `src/transport.c` owns TCP/TLS.
+
 ## Build OpenWrt packages
 
 `openwrt/Makefile` follows the OpenWrt package guidelines: compilation runs in
@@ -291,7 +382,7 @@ Two packages are built:
   OpenWrt `ALTERNATIVES` (priority 100) to register `/usr/sbin/sendmail` and
   `/usr/lib/sendmail` pointing to `/usr/bin/mbsmtp` via `update-alternatives`.
   These links have basename `sendmail`, so they automatically run in `sendmail`
-  mode and ignore no-stdin options.
+  mode and reject compose-only options.
 
 `.github/workflows/build.yml` cross-builds both packages with the official SDK
 for `mediatek/filogic` (`aarch64_cortex-a53`):
@@ -316,7 +407,7 @@ ls dist/
 
 ```sh
 # OpenWrt 25.x (apk):
-apk add --allow-untrusted ./mbsmtp-*-openwrt25.12.7.apk
+apk add --allow-untrusted ./mbsmtp-[0-9]*-openwrt25.12.7.apk
 apk add --allow-untrusted ./mbsmtp-mta-*-openwrt25.12.7.apk   # optional sendmail links
 
 # OpenWrt 24.x (opkg):

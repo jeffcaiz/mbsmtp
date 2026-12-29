@@ -11,7 +11,29 @@ permissions:
   contents: read
 
 jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pinned mbedTLS for native tests
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2 -o /tmp/mbedtls.tar.bz2
+          echo 'bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b  /tmp/mbedtls.tar.bz2' | sha256sum -c -
+          mkdir /tmp/mbedtls
+          tar -xjf /tmp/mbedtls.tar.bz2 -C /tmp/mbedtls --strip-components=1
+          cmake -S /tmp/mbedtls -B /tmp/native -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF -DCMAKE_INSTALL_PREFIX=/tmp/tls -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build /tmp/native --parallel 2
+          cmake --install /tmp/native
+      - name: Run CLI, SMTP, TLS and sanitizer tests
+        env:
+          CPPFLAGS: -I/tmp/tls/include
+          LDFLAGS: -L/tmp/tls/lib
+        run: make test test-asan test-ubsan
+
   build:
+    needs: regression
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:

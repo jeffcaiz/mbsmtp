@@ -29,7 +29,7 @@ rm -rf "$PKGDIR"
 mkdir -p "$PKGDIR/src"
 cp -a openwrt/. "$PKGDIR/"
 # OpenWrt's default Build/Prepare copies ./src/ into $(PKG_BUILD_DIR).
-cp mbsmtp.c Makefile LICENSE "$PKGDIR/src/"
+cp -R src Makefile LICENSE "$PKGDIR/src/"
 
 (
   cd "$SDK"
@@ -37,19 +37,24 @@ cp mbsmtp.c Makefile LICENSE "$PKGDIR/src/"
   grep -q '^CONFIG_PACKAGE_mbsmtp-mta=' .config 2>/dev/null || echo "CONFIG_PACKAGE_mbsmtp-mta=m" >> .config
   make defconfig >/dev/null
   make package/mbsmtp/check V=s
+  make package/mbsmtp/clean V=s
+  touch "$PKGDIR/.build-start"
   make package/mbsmtp/compile V=s
 )
 
 mkdir -p dist
-found=0
-for PKG in $(find "$SDK/bin" -type f \( -name 'mbsmtp*.apk' -o -name 'mbsmtp*.ipk' \) | sort); do
+VERSION=$(sed -n 's/^PKG_VERSION:=//p' openwrt/Makefile)
+REV=$(sed -n 's/^PKG_RELEASE:=//p' openwrt/Makefile)
+for name in mbsmtp mbsmtp-mta; do
+  PKG=$(find "$SDK/bin/packages/$ARCH" -type f -newer "$PKGDIR/.build-start" \
+    \( -name "$name-$VERSION-r$REV.apk" -o -name "${name}_$VERSION-r${REV}_$ARCH.ipk" \))
+  # Multiple results form a newline-separated string, which is not a file.
+  [ -f "$PKG" ] || { echo "Expected one fresh $name $VERSION package" >&2; exit 1; }
   BASE=$(basename "$PKG")
   case "$BASE" in
-    *.apk) OUT="dist/${BASE%.apk}-${ARCH}-openwrt${OPENWRT_RELEASE}.apk" ;;
-    *.ipk) OUT="dist/${BASE%.ipk}-openwrt${OPENWRT_RELEASE}.ipk" ;;
+    *.apk) OUT="dist/${BASE%.apk}-$ARCH-openwrt$OPENWRT_RELEASE.apk" ;;
+    *.ipk) OUT="dist/${BASE%.ipk}-openwrt$OPENWRT_RELEASE.ipk" ;;
   esac
   cp "$PKG" "$OUT"
   echo "built $OUT"
-  found=1
 done
-[ "$found" = 1 ] || { echo "mbsmtp packages not found under $SDK/bin" >&2; exit 1; }
