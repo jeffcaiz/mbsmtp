@@ -6,6 +6,7 @@ import ssl
 import subprocess
 import sys
 import time
+from threading import Event
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
@@ -80,11 +81,17 @@ class Regression(unittest.TestCase):
                 elif verb == b"RCPT" and b"bad@" in line:
                     reply = reject
                 elif verb == b"DATA":
+                    if self.truncate:
+                        self.truncate.write_bytes(b"")
                     sock.sendall(b"354 send\r\n")
                     for row in stream:
                         if row == b".\r\n":
+                            self.complete = True
                             break
                         self.message.extend(row)
+                        self.progress.set()
+                    else:
+                        return  # client aborted DATA
                 elif verb == b"QUIT":
                     if not quit_drop:
                         sock.sendall(b"221 bye\r\n")
@@ -99,8 +106,10 @@ class Regression(unittest.TestCase):
             sock.close()
 
     def smtp(self, *args, mode="plain", auth=b"AUTH PLAIN", result=b"235 ok",
-             reject=b"550 denied", slow=False, quit_drop=False, **kwargs):
+             reject=b"550 denied", slow=False, quit_drop=False, truncate=None, **kwargs):
+        self.truncate = truncate
         self.commands, self.message = [], bytearray()
+        self.complete, self.progress = False, Event()
         with socket.socket() as listener, ThreadPoolExecutor(1) as pool:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
@@ -209,6 +218,90 @@ class Regression(unittest.TestCase):
         self.invoke(HOST, "--max-size=3", "--body-file=-", "a", data=b"1234", code=65)
         self.invoke(HOST, "--body-file=/does-not-exist", "a", code=66)
         self.invoke(HOST, "a", data=b"bad header\n", code=65)
+
+    def test_stream_before_eof(self):
+        # A producer can wait for the first rows to reach the relay before
+        # generating the rest. Buffering the whole input would deadlock.
+        self.truncate = None
+        self.commands, self.message = [], bytearray()
+        self.complete, self.progress = False, Event()
+        with socket.socket() as listener, ThreadPoolExecutor(1) as pool:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(4)
+            server = pool.submit(self.serve, listener, "plain", b"SIZE", None, None, False, False)
+            args = [BIN, HOST, f"--port={listener.getsockname()[1]}", "-t"]
+            with subprocess.Popen(args, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=dict(os.environ, EMAIL="router@example.org")) as client:
+                try:
+                    client.stdin.write(b"To: root\r\n\r\n" + b"row\n" * 4096)
+                    client.stdin.flush()
+                    self.assertTrue(self.progress.wait(3), "DATA stalled until stdin EOF")
+                    _, err = client.communicate(b".end\r", timeout=4)
+                    self.assertEqual(client.returncode, 0, err)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+            server.result()
+        self.assertTrue(self.complete)
+        self.assertTrue(self.message.endswith(b"row\r\n" * 4096 + b"..end\r\n"))
+
+    def test_late_input_errors(self):
+        prefix = b"row\n" * 6000
+        for suffix, limit in [(b"\0", 30000), (b"x", len(prefix))]:
+            with self.subTest(limit=limit):
+                self.smtp("--body-file=-", "root", f"--max-size={limit}",
+                          data=prefix + suffix, code=65)
+                self.assertGreater(len(self.message), 0)
+                self.assertFalse(self.complete)
+                self.assertNotIn(b"QUIT", self.commands)
+
+    def test_truncated_file(self):
+        path = ROOT / "shrinking"
+        path.write_bytes(b"row\n" * 8192)
+        self.smtp("--body-file", path, "root", code=74, truncate=path)
+        self.assertFalse(self.complete)
+        self.assertNotIn(b"QUIT", self.commands)
+
+    def test_file_boundaries(self):
+        path = ROOT / "boundaries"
+        raw = b"x" * 8191 + b"\r\n." + b"z" * 8189 + b"\r.next\r\r\n."
+        path.write_bytes(raw)
+        self.smtp("--body-file", path, "root", f"--max-size={len(raw)}")
+        self.assertTrue(self.complete)
+        self.assertEqual(self.message.split(b"\r\n\r\n", 1)[1],
+                         b"x" * 8191 + b"\r\n.." + b"z" * 8189 + b"\r\n..next\r\n\r\n..\r\n")
+        self.invoke(HOST, "--body-file", path, "root", f"--max-size={len(raw)-1}", code=65)
+
+    def test_header_boundaries(self):
+        for size in (8191, 8192, 8193, 16384):
+            prefix = b"To: root\r\nX-Pad: "
+            msg = prefix + b"x" * (size - len(prefix) - 4) + b"\r\n\r\n.body"
+            self.smtp("-t", data=msg, mode="tls")
+            self.assertEqual(self.message.split(b"\r\n\r\n", 1)[1], b"..body\r\n")
+        self.invoke(HOST, "-t", data=b"To: root\nX: " + b"x" * 262144, code=65)
+
+    def test_prebuilt_attachment(self):
+        from email.message import EmailMessage
+        from email.parser import BytesParser
+        from email.policy import SMTP
+        msg = EmailMessage()
+        msg["To"] = "ops@example.org"
+        msg.set_content("report")
+        payload = bytes(range(256)) * 256
+        msg.add_attachment(payload, maintype="application", subtype="octet-stream",
+                           filename="report.bin")
+        self.smtp("-t", data=msg.as_bytes(policy=SMTP))
+        parsed = BytesParser(policy=SMTP).parsebytes(self.message)
+        attachment, = parsed.iter_attachments()
+        self.assertEqual(attachment.get_filename(), "report.bin")
+        self.assertEqual(attachment.get_payload(decode=True), payload)
+
+    def test_empty_body(self):
+        for raw in (b"To: root", b"To: root\r\n\r\n"):
+            self.smtp("-t", data=raw)
+            self.assertTrue(self.complete)
+            self.assertTrue(self.message.endswith(b"\r\n\r\n"))
 
     def test_envelope(self):
         self.smtp("-t", data=b'To: "Team, <old@x>" <new@x>\nCc: new@x,\n b@x\n'

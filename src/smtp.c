@@ -276,23 +276,41 @@ static int authenticate(connection *c, int auth_method, const char *user, const 
 /* Stream the normalized body in bounded chunks, including very long lines. */
 static int write_data(connection *c, const message_t *m)
 {
-    if (transport_write(c, (const unsigned char *)m->headers, strlen(m->headers)) < 0)
-        return -1;
     unsigned char buf[8192];
-    size_t n = 0;
+    size_t n = strlen(m->headers);
+    /* Coalesce headers and small bodies into a single write. Reserve space
+     * for CRLF and the DATA terminator even if the body is empty. */
+    if (n > sizeof(buf) - 6) {
+        if (transport_write(c, (const unsigned char *)m->headers, n) < 0)
+            return -1;
+        n = 0;
+    } else {
+        memcpy(buf, m->headers, n);
+    }
     bool start = true;
-    for (const char *p = m->body; *p; p++) {
-        if (n > sizeof(buf) - 6) {
-            if (transport_write(c, buf, n) < 0)
-                return -1;
-            n = 0;
+    for (;;) {
+        const char *p = input_chunk(m->input);
+        for (; *p; p++) {
+            if (n > sizeof(buf) - 6) {
+                if (transport_write(c, buf, n) < 0)
+                    return -1;
+                n = 0;
+            }
+            if (start && *p == '.')
+                buf[n++] = '.';
+            if (*p == '\n')
+                buf[n++] = '\r';
+            buf[n++] = (unsigned char)*p;
+            start = *p == '\n';
         }
-        if (start && *p == '.')
-            buf[n++] = '.';
-        if (*p == '\n')
-            buf[n++] = '\r';
-        buf[n++] = (unsigned char)*p;
-        start = *p == '\n';
+        int rc = input_next(m->input);
+        if (rc) {
+            /* No final dot or QUIT after a local failure during DATA. */
+            c->status = rc;
+            return -1;
+        }
+        if (!*input_chunk(m->input))
+            break;
     }
     if (!start) {
         buf[n++] = '\r';

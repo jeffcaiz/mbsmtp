@@ -44,7 +44,7 @@ void message_free(message_t *m)
         sb_free(&m->items[i].value);
     }
     free(m->items);
-    sb_free(&m->input);
+    input_free(m->input);
     free(m->sender);
     free(m->headers);
     for (size_t i = 0; i < m->recipients.count; i++)
@@ -54,60 +54,10 @@ void message_free(message_t *m)
     memset(m, 0, sizeof(*m));
 }
 
-static int read_input(const char *path, strbuf *out, size_t limit)
-{
-    FILE *fp = path && strcmp(path, "-") ? fopen(path, "rb") : stdin;
-    if (!fp) {
-        failf("cannot open %s: %s", path, strerror(errno));
-        return EX_NOINPUT;
-    }
-    char chunk[8192];
-    size_t n;
-    int rc = 0;
-    while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
-        if (out->len + n > limit) {
-            failf("input exceeds %zu bytes", limit);
-            rc = EX_DATAERR;
-            break;
-        }
-        sb_append_n(out, chunk, n);
-    }
-    if (ferror(fp)) {
-        failf("message read failed: %s", strerror(errno));
-        rc = EX_IOERR;
-    }
-    if (fp != stdin)
-        fclose(fp);
-    if (!out->data)
-        sb_append(out, "");
-    return rc;
-}
-
-static char *normalize_lf(char *src, size_t n)
-{
-    char *out = src;
-    size_t j = 0;
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if (c == 0) {
-            return NULL;
-        }
-        if (c == '\r') {
-            if (i + 1 < n && src[i + 1] == '\n')
-                i++;
-            out[j++] = '\n';
-        } else {
-            out[j++] = (char)c;
-        }
-    }
-    out[j] = '\0';
-    return out;
-}
-
-static int parse_message(const char *data, message_t *m)
+static int parse_headers(const char *data, message_t *m)
 {
     size_t len = strlen(data);
-    size_t pos = 0, body_start = len;
+    size_t pos = 0;
 
     while (pos < len) {
         const char *nl = memchr(data + pos, '\n', len - pos);
@@ -117,10 +67,8 @@ static int parse_message(const char *data, message_t *m)
 
         if (line_end > MAX_HEADERS_SIZE)
             return failf("message headers too large");
-        if (llen == 0) {
-            body_start = nl ? line_end + 1 : line_end;
+        if (llen == 0)
             break;
-        }
         if (line[0] == ' ' || line[0] == '\t') {
             if (m->count == 0) {
                 failf("header continuation line without a preceding header");
@@ -175,7 +123,6 @@ static int parse_message(const char *data, message_t *m)
         }
         pos = nl ? line_end + 1 : len;
     }
-    m->body = data + body_start;
     return 0;
 }
 
@@ -325,40 +272,27 @@ static int compose(const cli_opts *cli, message_t *m, size_t limit)
         sb_appendf(&headers, "%s%s", i ? ",\n " : "", m->recipients.items[i]);
     sb_append(&headers, "\nMIME-Version: 1.0\nContent-Type: text/plain; "
                         "charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n");
-    int rc = parse_message(headers.data, m);
+    int rc = parse_headers(headers.data, m);
     sb_free(&headers);
     if (rc)
         return EX_DATAERR;
-    if (cli->has_body_file) {
-        rc = read_input(cli->body_file, &m->input, limit);
-        if (rc)
-            return rc;
-    } else {
-        if (cli->body && strlen(cli->body) > limit) {
-            failf("body exceeds %zu bytes", limit);
-            return EX_DATAERR;
-        }
-        sb_append(&m->input, cli->body ? cli->body : "");
-    }
-    m->body = normalize_lf(m->input.data, m->input.len);
-    if (!m->body) {
-        failf("body contains NUL bytes");
-        return EX_DATAERR;
-    }
-    return 0;
+    if (cli->has_body_file)
+        return input_open(m, cli->body_file, NULL, limit);
+    return input_open(m, NULL, cli->body ? cli->body : "", limit);
 }
 
 static int read_message(const cli_opts *cli, message_t *m, size_t limit)
 {
-    int rc = read_input(NULL, &m->input, limit);
+    int rc = input_open(m, NULL, NULL, limit);
     if (rc)
         return rc;
-    if (!normalize_lf(m->input.data, m->input.len)) {
-        failf("message contains NUL bytes");
-        return EX_DATAERR;
-    }
-    if (parse_message(m->input.data, m) < 0)
-        return EX_DATAERR;
+    strbuf headers = {0};
+    rc = input_headers(m->input, &headers);
+    if (!rc && parse_headers(headers.data, m) < 0)
+        rc = EX_DATAERR;
+    sb_free(&headers);
+    if (rc)
+        return rc;
     if (cli->read_recipients) {
         for (size_t i = 0; i < m->count; i++) {
             header_field *h = &m->items[i];

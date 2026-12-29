@@ -290,6 +290,27 @@ configured via `--host`, `-a`, or config.
 - `BODY=8BITMIME` added when server advertises `8BITMIME`. Bodies are not
   re-encoded to Base64/QP. SMTPUTF8 is not supported (envelope addresses ASCII).
 
+### Large reports and attachments
+
+For log excerpts, periodic reports or command output, stream plain text directly
+into the body. For a file attachment, have the upstream application build a
+complete MIME message with a Content-Disposition header and Base64-encoded
+binary parts. Send that message through stdin. There is no `--attach` flag.
+
+```sh
+# Plain text inside the message
+mbsmtp --subject="Daily report" --body-file=report.txt ops@example.com
+logread | mbsmtp --subject="Router log" --body-file=- ops@example.com
+
+# Already assembled multipart message, including To and MIME headers
+mbsmtp -t < report-with-attachment.eml
+```
+
+Use finite inputs. A live log tail that never closes keeps the SMTP transaction
+open. EOF on a pipe ends the message even if the producer failed. If partial
+reports are unacceptable, check the producer's exit status before submitting a
+completed file. The sendmail input limit includes encoded attachment bytes.
+
 ### Delivery and resource limits
 
 - Addresses may be local names or ASCII dot-atom mailboxes with DNS-style
@@ -303,9 +324,15 @@ configured via `--host`, `-a`, or config.
   Use a lower value such as `max_size 1048576` for small router alerts.
   Headers are limited to 256 KiB and 1024 fields. Up to 1024 distinct
   recipients are accepted.
-- The client validates input before connecting, keeps one normalized input
-  buffer and sends the body in 8 KiB chunks. Memory still scales with input
-  size. The input limit does not bound total process memory.
+- File and stdin bodies stream through an 8 KiB input buffer and an 8 KiB
+  output buffer. Only the bounded header section needs to be parsed in full.
+  The client does not spool the body to disk. Inline `--body` text still lives
+  in process memory.
+- Headers and addresses are validated before connecting. Body validation
+  continues during DATA. A late NUL byte, size violation or read failure
+  closes the connection without the final SMTP dot. The relay may already
+  have received a prefix but the client never commits that partial message.
+  The client may stop reading stdin early on error.
 - A missing Message-ID uses 16 random bytes from `/dev/urandom`.
 
 ## Exit codes (`<sysexits.h>`)
@@ -321,6 +348,7 @@ DATA (a subsequent `QUIT` failure does not change delivery status).
 | 66 | `EX_NOINPUT` | Missing `-C` config file, password file, or `--body-file` |
 | 67 | `EX_NOUSER` | No recipients, or invalid recipient/sender address |
 | 69 | `EX_UNAVAILABLE` | SMTP 5xx permanent failure or TLS/certificate failure |
+| 74 | `EX_IOERR` | Message read error or input file shrank during reading |
 | 75 | `EX_TEMPFAIL` | Network/timeout failure or SMTP 4xx temporary failure |
 | 77 | `EX_NOPERM` | SMTP authentication rejected |
 | 78 | `EX_CONFIG` | Config error, missing account/host, or missing password |
@@ -365,7 +393,8 @@ three targets before building either package format.
 
 The entry point in `src/main.c` coordinates CLI parsing, configuration,
 message preparation, credential lookup and SMTP delivery. `src/address.c`
-handles mailbox lists, `src/message.c` owns the input and headers,
+handles mailbox lists, `src/input.c` streams and normalizes input,
+`src/message.c` parses and builds headers,
 `src/smtp.c` owns the SMTP conversation and `src/transport.c` owns TCP/TLS.
 
 ## Build OpenWrt packages

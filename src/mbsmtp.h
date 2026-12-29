@@ -144,11 +144,12 @@ typedef struct {
     uint16_t *slots; /* optional hash index, 1-based offsets into items */
 } address_list;
 
+typedef struct message_input message_input;
+
 typedef struct {
     header_field *items;
     size_t count;
-    strbuf input;
-    const char *body; /* borrowed from input */
+    message_input *input;
     address_list recipients;
     char *sender;
     char *headers;
@@ -221,6 +222,13 @@ int get_password(const settings_t *s, char **pass);
 bool valid_bare_addr(const char *s);
 int add_recipients(message_t *m, const char *text);
 char *first_header_address(const message_t *m, const char *name);
+
+/* input.c */
+int input_open(message_t *m, const char *path, const char *text, size_t limit);
+int input_headers(message_input *in, strbuf *headers);
+const char *input_chunk(const message_input *in);
+int input_next(message_input *in);
+void input_free(message_input *in);
 
 /* message.c */
 void message_free(message_t *m);
