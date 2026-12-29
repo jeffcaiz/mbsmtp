@@ -1,0 +1,123 @@
+name: Build OpenWrt packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - openwrt_version: 25.12.7
+            arch: aarch64_cortex-a53
+            sdk_url: https://downloads.openwrt.org/releases/25.12.7/targets/mediatek/filogic/openwrt-sdk-25.12.7-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sdk_sha256: de190954b4beff475f1b1a4dcd076ad55612a66ab3db4e01abada876ef8348bb
+            sdk_staging: target-aarch64_cortex-a53_musl
+          - openwrt_version: 24.10.8
+            arch: aarch64_cortex-a53
+            sdk_url: https://downloads.openwrt.org/releases/24.10.8/targets/mediatek/filogic/openwrt-sdk-24.10.8-mediatek-filogic_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+            sdk_sha256: d9fd074f281823a3023e8f6a73aaac598018c898ec9ac4d1c507b596930d7482
+            sdk_staging: target-aarch64_cortex-a53_musl
+    env:
+      OPENWRT_RELEASE: ${{ matrix.openwrt_version }}
+      OPENWRT_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bzip2 ca-certificates curl file perl python3 \
+            rsync xz-utils zstd
+
+      - name: Download and verify OpenWrt SDK
+        env:
+          SDK_URL: ${{ matrix.sdk_url }}
+          SDK_SHA256: ${{ matrix.sdk_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/sdk
+          curl -fsSL --retry 3 "$SDK_URL" -o /tmp/sdk/sdk.tar.zst
+          echo "$SDK_SHA256  /tmp/sdk/sdk.tar.zst" | sha256sum -c -
+          tar --zstd -xf /tmp/sdk/sdk.tar.zst -C /tmp/sdk
+          SDK=$(ls -d /tmp/sdk/openwrt-sdk-* | head -1)
+          test -n "$SDK"
+          echo "OPENWRT_SDK=$SDK" >> "$GITHUB_ENV"
+
+      - name: Build mbedTLS in SDK staging
+        env:
+          SDK_STAGING: ${{ matrix.sdk_staging }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://codeload.github.com/openwrt/openwrt/tar.gz/refs/tags/v${OPENWRT_RELEASE}" -o /tmp/openwrt-src.tar.gz
+          rm -rf /tmp/openwrt-src "$OPENWRT_SDK/package/libs/mbedtls"
+          mkdir -p /tmp/openwrt-src "$OPENWRT_SDK/package/libs"
+          tar -xzf /tmp/openwrt-src.tar.gz -C /tmp/openwrt-src --strip-components=1 --wildcards '*/package/libs/mbedtls'
+          cp -a /tmp/openwrt-src/package/libs/mbedtls "$OPENWRT_SDK/package/libs/mbedtls"
+          cd "$OPENWRT_SDK"
+          make defconfig
+          make package/libs/mbedtls/compile -j"$(nproc)"
+          test -f "staging_dir/$SDK_STAGING/usr/include/mbedtls/ssl.h"
+          test -f "staging_dir/$SDK_STAGING/usr/lib/libmbedtls.so"
+
+      - name: Build OpenWrt package
+        run: ./tools/build-package.sh
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-packages-${{ matrix.arch }}-openwrt-${{ matrix.openwrt_version }}
+          path: |
+            dist/*.apk
+            dist/*.ipk
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download OpenWrt package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: openwrt-packages-*
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum *.apk *.ipk > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            for name in $(gh release view "$TAG" --json assets --jq '.assets[].name'); do
+              if [ ! -f "dist/$name" ]; then
+                gh release delete-asset "$TAG" "$name" --yes
+              fi
+            done
+            gh release upload "$TAG" dist/*.apk dist/*.ipk dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" dist/*.apk dist/*.ipk dist/SHA256SUMS --title "$TAG" --generate-notes
+          fi
