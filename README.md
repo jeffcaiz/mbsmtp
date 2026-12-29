@@ -31,7 +31,6 @@ or app password in `/etc/mbsmtp.password`, readable only by the sending user.
 Use `security starttls` for port 587 or `security tls` for implicit TLS on 465.
 
 ```ini
-account default
 host smtp.example.com
 security starttls
 auth on
@@ -62,7 +61,7 @@ depends on the receiving mail system.
 ## Documentation
 
 - [Sending mail](docs/usage.md) covers pipes, attachments, headers and size limits.
-- [Configuration](docs/configuration.md) covers accounts, TLS, credentials and timeouts.
+- [Configuration](docs/configuration.md) covers TLS, credentials and timeouts.
 - [CLI reference](docs/reference.md) lists options, exit codes and `msmtp` compatibility.
 - [Build and test](docs/building.md) covers native Linux, OpenWrt SDKs and regression tests.
 

@@ -4,50 +4,30 @@
 
 ## Configuration file
 
-Reads `/etc/mbsmtprc` (optional), then `~/.msmtprc` (optional) or the file from
-`-C` / `--file` (must exist if `-C` is given).
+For one relay, put the settings directly in `/etc/mbsmtprc`. Replace the
+example addresses and store the SMTP password or app password in a separate
+file readable only by the sending user.
 
-Account selection:
-1. `-a` / `--account` picks the named account (must exist).
-2. Else `-f` / `--from` picks the first account whose `from` equals that address.
-3. Otherwise `default` (top-level keys without an `account` block apply to
-   `default`).
-4. CLI options override account settings. `--host` bypasses config files
-   completely (and is mutually exclusive with `-a`).
-
-Each file starts at the default account. An account can inherit from one
-previously defined account. Unknown parents, multiple parents and unreadable
-configuration files are errors. Only missing optional files are skipped.
-
-Syntax: `#` comments, blank lines, `key argument` (optionally double-quoted) or
-`key=value`. Boolean values accept `on`/`off` (bare key = `on`). Supported keys:
-`defaults`, `account <name> [:<parent>]`, `host`, `port`, `security`,
-`allow_insecure_auth`, `max_size`, `session_timeout` (0–86400 seconds), `timeout` (seconds
-1–86400), `domain` (EHLO argument), `tls`, `tls_starttls`, `tls_trust_file` (path
-or `system`), `tls_certcheck`, `tls_host_override`, `auth` (`on`/`off`/`plain`/`login`),
-`user`, `password`, `passwordeval`, `password_file`, `password_stdin`, `from`
-(supports `%F` for the `From:` header address).
-
-Example `/etc/mbsmtprc` (installed by the OpenWrt package with mode `0600`):
-
-```
-defaults
-    tls on
-    tls_trust_file system
-    timeout 30
-
-account default
-    host smtp.example.com
-    port 587
-    tls_starttls on
-    auth on
-    user sender@example.com
-    passwordeval cat /etc/mbsmtp.password
-    from sender@example.com
+```ini
+host smtp.example.com
+security starttls
+auth on
+user router@example.com
+password_file /etc/mbsmtp.password
+from router@example.com
 ```
 
-`SMTPSERVER` environment variable is used as a host fallback when no host is
-configured via `--host`, `-a`, or config.
+Run `mbsmtp -P` to preview the settings and `mbsmtp --check` to test the login
+without sending mail. For multiple accounts, see [Advanced configuration](#advanced-configuration).
+
+Write one setting per line as `key value` or `key=value`. Values can be
+double-quoted. Blank lines and `#` comments are allowed. Boolean settings
+accept `on` or `off`. A bare boolean key means `on`.
+
+mbsmtp reads `/etc/mbsmtprc` first, then `~/.msmtprc`. Use `-C FILE` or
+`--file=FILE` to replace the user file. Missing standard files are skipped.
+An unreadable file or a missing explicitly requested file is an error.
+Command-line settings take precedence. Specifying `--host` skips both files.
 
 ## Security modes and ports
 
@@ -99,8 +79,7 @@ together fail with `EX_USAGE` (64).
   when authentication is enabled.
   No MAIL, RCPT or DATA is sent. Success confirms the connection and configured
   login only. Relay permissions and final delivery require a real message.
-  Use `mbsmtp --check -a work` to test a named account or
-  `mbsmtp --check --host=smtp.example.com --security=tls` for a direct TLS check.
+  Use `mbsmtp --check --host=smtp.example.com --security=tls` for a direct TLS check.
 
 ## Timeouts
 
@@ -114,6 +93,79 @@ together fail with `EX_USAGE` (64).
   Expiry returns 75 unless the relay has already acknowledged the message
   or the connection check has completed. A timeout waiting for the final
   DATA reply leaves delivery uncertain. Check before retrying.
+
+## Advanced configuration
+
+### Multiple accounts and shared settings
+
+Use `defaults` for settings shared by new accounts. Use `account default`
+for the account mbsmtp selects when no other account matches.
+
+```ini
+defaults
+    security starttls
+    auth on
+    timeout 15
+
+account default
+    host smtp.example.com
+    user router@example.com
+    password_file /etc/mbsmtp.password
+    from router@example.com
+
+account backup
+    host smtp.example.org
+    user backup@example.org
+    password_file /etc/backup.password
+    from backup@example.org
+```
+
+Both accounts use STARTTLS and a 15-second timeout. Each has its own server
+and credentials. Run `mbsmtp -P` to preview the primary relay or
+`mbsmtp -P -a backup` to preview the backup. Switching is manual.
+
+Each file begins with `default` selected. Settings before the first
+`account` or `defaults` line apply to that account, even if the previous file
+ended with `account backup`. Indentation is optional. Reopening an existing
+account by name keeps its settings unless you specify a parent.
+
+### Inherit from an account
+
+Write `account child : parent` to copy the parent's current settings, then
+override individual values. For example, append this to the file above if
+the primary relay allows the same login to send from an alias.
+
+```ini
+account alerts : default
+    from alerts@example.com
+```
+
+`mbsmtp -P -a alerts` now shows the primary host, login and password source
+with `alerts@example.com` as the sender. Later changes to `default` leave
+`alerts` unchanged. If you change the host, review the inherited credentials
+before connecting.
+
+The parent must already be defined in the same file or an earlier file.
+For example, a user file can inherit from an account in `/etc/mbsmtprc`.
+Unknown parents, self-inheritance and multiple parents are errors.
+
+### Account selection
+
+1. `-a NAME` or `--account=NAME` selects an existing account by name.
+2. Without `-a`, `-f ADDRESS` or `--from=ADDRESS` selects the first account
+   whose `from` exactly matches the address.
+3. Otherwise mbsmtp uses `default`.
+
+`--host` bypasses account selection and cannot be combined with `-a`.
+If no host is configured and `-a` was omitted, mbsmtp tries `SMTPSERVER`.
+
+### Configuration keys
+
+- Connection — `host`, `port`, `domain` (EHLO name), `timeout`, `session_timeout`
+- TLS — `security`, `tls`, `tls_starttls`, `tls_trust_file`, `tls_certcheck`, `tls_host_override`
+- Authentication — `auth` (`on`, `off`, `plain` or `login`), `allow_insecure_auth`, `user`,
+  `password`, `passwordeval`, `password_file`, `password_stdin`
+- Message — `from` (supports `%F` for the `From:` header address), `max_size`
 
 ## Upgrading from 0.3.0
 
