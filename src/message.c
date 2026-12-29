@@ -45,6 +45,7 @@ void message_free(message_t *m)
     }
     free(m->items);
     input_free(m->input);
+    mime_free(m->mixed);
     free(m->sender);
     free(m->headers);
     for (size_t i = 0; i < m->recipients.count; i++)
@@ -238,20 +239,12 @@ static char *build_headers(const message_t *m, const char *envelope_from, const 
         if (di == 0)
             strcpy(domain_buf, "localhost");
 
-        unsigned char id[16];
-        FILE *rng = fopen("/dev/urandom", "rb");
-        if (!rng || fread(id, 1, sizeof(id), rng) != sizeof(id)) {
-            if (rng)
-                fclose(rng);
+        char id[33];
+        if (random_id(id) < 0) {
             sb_free(&wire);
-            failf("cannot generate Message-ID");
             return NULL;
         }
-        fclose(rng);
-        sb_append(&wire, "Message-ID: <");
-        for (size_t i = 0; i < sizeof(id); i++)
-            sb_appendf(&wire, "%02x", (unsigned)id[i]);
-        sb_appendf(&wire, "@%s>\r\n", domain_buf);
+        sb_appendf(&wire, "Message-ID: <%s@%s>\r\n", id, domain_buf);
     }
     sb_append(&wire, "\r\n");
     return wire.data;
@@ -270,15 +263,17 @@ static int compose(const cli_opts *cli, message_t *m, size_t limit)
     sb_append(&headers, "To: ");
     for (size_t i = 0; i < m->recipients.count; i++)
         sb_appendf(&headers, "%s%s", i ? ",\n " : "", m->recipients.items[i]);
-    sb_append(&headers, "\nMIME-Version: 1.0\nContent-Type: text/plain; "
-                        "charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n");
-    int rc = parse_headers(headers.data, m);
+    int rc = EX_OK;
+    sb_append(&headers, "\nMIME-Version: 1.0\n");
+    if (cli->attachment_count)
+        rc = mime_prepare(m, cli, limit, &headers);
+    else
+        sb_append(&headers,
+                  "Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n");
+    if (!rc && parse_headers(headers.data, m) < 0)
+        rc = EX_DATAERR;
     sb_free(&headers);
-    if (rc)
-        return EX_DATAERR;
-    if (cli->has_body_file)
-        return input_open(m, cli->body_file, NULL, limit);
-    return input_open(m, NULL, cli->body ? cli->body : "", limit);
+    return rc;
 }
 
 static int read_message(const cli_opts *cli, message_t *m, size_t limit)
@@ -355,7 +350,20 @@ int prepare_message(const cli_opts *cli, const settings_t *s, int mode, message_
         return EX_NOUSER;
     }
     m->headers = build_headers(m, m->sender, s->domain, s->host, cli->full_name);
-    return m->headers ? 0 : EX_OSERR;
+    if (!m->headers)
+        return EX_OSERR;
+    if (mode != MODE_COMPOSE)
+        return EX_OK;
+    size_t limit = s->max_size;
+    if (m->mixed) {
+        rc = mime_finish_headers(m);
+        if (rc)
+            return rc;
+        limit = mime_body_limit(m->mixed);
+    }
+    if (cli->has_body_file)
+        return input_open(m, cli->body_file, NULL, limit);
+    return input_open(m, NULL, cli->body ? cli->body : "", limit);
 invalid:
     failf("invalid recipient address");
     return EX_NOUSER;

@@ -2,7 +2,7 @@
 # Supported commands:
 #   defaults
 #   account <name> [:<parent>]
-#   host, port, timeout, domain, max_size (bytes)
+#   host, port, timeout, session_timeout, domain, max_size (bytes)
 #   security plain|starttls|tls (25|587|465), allow_insecure_auth (default off)
 #   tls, tls_starttls, tls_trust_file, tls_certcheck, tls_host_override
 #   auth (off|on|plain|login), user, password, passwordeval, password_file, from
@@ -14,6 +14,7 @@ defaults
     tls_trust_file system
     tls_certcheck on
     timeout 30
+    # session_timeout 120  # optional overall SMTP limit in seconds
     auth off
 
 # Default account used by sendmail/msmtp calls that do not pass --host:

@@ -5,13 +5,13 @@ static void print_usage(FILE *out)
     fprintf(out,
             "Usage: mbsmtp [options] [--] recipients...           (sendmail mode)\n"
             "       mbsmtp [options] -t [recipients...]             (sendmail mode)\n"
-            "       mbsmtp [options] --body TEXT [--to ADDR ...]   (compose mode)\n"
+            "       mbsmtp [options] [--body TEXT] [--attach FILE] --to ADDR (compose)\n"
             "Two message modes (--mode=sendmail|compose):\n"
             "  sendmail  Read complete RFC 5322 message from stdin (msmtp style).\n"
             "  compose   Build plain-text message from --subject/--body/--to (never reads\n"
             "            stdin for the message unless --body-file=- is given).\n"
             "Mode selection: basename 'sendmail' forces sendmail mode; otherwise explicit\n"
-            "  --mode wins; otherwise --body/--body-file triggers compose mode.\n\n"
+            "  --mode wins; otherwise --body/--body-file/--attach triggers compose mode.\n\n"
             "Configuration options:\n"
             "  --host=HOST           SMTP server (bypasses config files; no config merged)\n"
             "  --server=HOST[:PORT]  Alias for --host (and optional :PORT)\n"
@@ -26,6 +26,7 @@ static void print_usage(FILE *out)
             "  --starttls            Legacy alias for --tls=on --tls-starttls=on\n"
             "  --tls-trust-file=FILE CA bundle file, or 'system' (default: " DEFAULT_CA_FILE ")\n"
             "  --tls-certcheck[=on|off] Verify certificate and hostname (default: on)\n"
+            "  --session-timeout=N   Overall SMTP seconds (0 disables, default 0)\n"
             "  --timeout=SECONDS     Connect and I/O timeout (default: 30)\n"
             "  --domain=DOMAIN       EHLO argument (default: localhost)\n"
             "  --auth[=on|off|plain|login] Enable or choose SMTP AUTH (default: off)\n"
@@ -42,9 +43,10 @@ static void print_usage(FILE *out)
             "  -t, --read-recipients Add recipients from To:, Cc:, Bcc: headers\n"
             "  --read-envelope-from  Read envelope sender from From: header\n"
             "  -F NAME               Full name used when adding missing From: header\n"
-            "Compose-mode options (also triggers compose when --body/--body-file used):\n"
+            "Compose options (--body, --body-file or --attach selects compose):\n"
             "  --subject=SUBJECT     Subject (UTF-8 RFC 2047 encoded automatically)\n"
             "  --body=TEXT           Plain-text body (UTF-8, dot-stuffed, CRLF-normalized)\n"
+            "  --attach=FILE         Attach a regular file (repeatable, up to 16)\n"
             "  --body-file=FILE      Read body from FILE, or '-' for stdin\n"
             "  --to=ADDR             Recipient (repeatable or comma-separated; adds to args)\n"
             "General options:\n"
@@ -219,6 +221,7 @@ int parse_cli(int argc, char **argv, cli_opts *cli)
                 K_BODY,
                 K_BODY_FILE,
                 K_SUBJECT,
+                K_ATTACH,
                 K_TO,
                 K_MODE,
                 K_SERVER
@@ -232,6 +235,10 @@ int parse_cli(int argc, char **argv, cli_opts *cli)
                 key = "max_size";
             else if (strcmp(namebuf, "port") == 0)
                 key = "port";
+            else if (!strcmp(namebuf, "session-timeout"))
+                key = "session_timeout";
+            else if (!strcmp(namebuf, "attach"))
+                kind = K_ATTACH;
             else if (strcmp(namebuf, "timeout") == 0)
                 key = "timeout";
             else if (strcmp(namebuf, "domain") == 0)
@@ -294,6 +301,13 @@ int parse_cli(int argc, char **argv, cli_opts *cli)
                 break;
             case K_SUBJECT:
                 set_str(&cli->subject, val);
+                break;
+            case K_ATTACH:
+                if (!*val || !strcmp(val, "-"))
+                    return failf("--attach requires a regular file path");
+                if (cli->attachment_count == MAX_ATTACHMENTS)
+                    return failf("at most %d attachments allowed", MAX_ATTACHMENTS);
+                cli->attachments[cli->attachment_count++] = val;
                 break;
             case K_TO:
                 cli->to_args = xrealloc(cli->to_args, (cli->to_count + 1) * sizeof(*cli->to_args));
@@ -410,7 +424,7 @@ int select_mode(const char *path, const cli_opts *cli, int *mode)
 {
     const char *slash = strrchr(path, '/');
     bool forced = !strcmp(slash ? slash + 1 : path, "sendmail");
-    bool body = cli->has_body || cli->has_body_file;
+    bool body = cli->has_body || cli->has_body_file || cli->attachment_count;
     bool direct = body || cli->subject || cli->to_count;
     if (forced && (cli->mode_arg == MODE_COMPOSE || cli->check))
         return failf("invoked via sendmail: mode is fixed to sendmail");
@@ -424,7 +438,7 @@ int select_mode(const char *path, const cli_opts *cli, int *mode)
             : body          ? MODE_COMPOSE
                             : MODE_SENDMAIL;
     if (*mode == MODE_SENDMAIL && direct)
-        return failf("--subject/--body/--body-file/--to require compose mode");
+        return failf("--subject/--body/--body-file/--attach/--to require compose mode");
     if (*mode == MODE_COMPOSE && (cli->read_recipients || cli->read_envelope_from))
         return failf("-t and --read-envelope-from require sendmail mode");
     if (cli->has_body && cli->has_body_file)

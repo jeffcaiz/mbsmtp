@@ -120,8 +120,22 @@ ssize_t transport_read(connection *c)
     }
 }
 
-int tcp_connect(const char *host, const char *port, int timeout_ms, bool check)
+void check_stage(connection *c, const char *next)
 {
+    if (!c->check)
+        return;
+    int64_t now = now_ms();
+    if (c->stage) {
+        printf("[OK] %s (%lld ms)\n", c->stage, (long long)(now - c->stage_start));
+        fflush(stdout);
+    }
+    c->stage = next;
+    c->stage_start = now;
+}
+
+int tcp_connect(const char *host, const char *port, connection *c)
+{
+    check_stage(c, "DNS resolution");
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -132,9 +146,8 @@ int tcp_connect(const char *host, const char *port, int timeout_ms, bool check)
         return failf("cannot resolve '%s': %s", host, gai_strerror(gai));
     }
 
-    if (check)
-        puts("[OK] DNS resolution");
-    int64_t deadline = now_ms() + timeout_ms;
+    check_stage(c, "TCP connection");
+    int64_t deadline = now_ms() + c->io_timeout_ms;
     int fd = -1;
     int saved_errno = ECONNREFUSED;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {

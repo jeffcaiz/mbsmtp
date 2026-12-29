@@ -32,11 +32,12 @@
 #include <mbedtls/x509_crt.h>
 #include <psa/crypto.h>
 
-#define PROGRAM_VERSION "0.5.0"
+#define PROGRAM_VERSION "0.6.0"
 #define DEFAULT_CA_FILE "/etc/ssl/certs/ca-certificates.crt"
 #ifndef SYSTEM_CONFIG_FILE
 #define SYSTEM_CONFIG_FILE "/etc/mbsmtprc"
 #endif
+#define MAX_ATTACHMENTS 16
 #define MAX_RECIPIENTS 1024
 #define MAX_HEADERS_SIZE (256 * 1024)
 #define SMTP_MAX_LINE 8192
@@ -54,6 +55,9 @@ typedef struct {
 typedef struct {
     int status;
     int fd;
+    bool check;
+    const char *stage;
+    int64_t stage_start;
     bool use_tls;
     int io_timeout_ms;
     int64_t deadline_ms;
@@ -78,6 +82,7 @@ typedef struct {
     char *tls_trust_file;
     char *tls_host_override;
     long timeout_sec;
+    long session_timeout;
     bool allow_insecure_auth;
     bool submission_port;
     long max_size;
@@ -124,7 +129,8 @@ enum {
     M_FROM = 1ULL << 14,
     M_PASSSTDIN = 1ULL << 15,
     M_INSECURE = 1ULL << 16,
-    M_SIZE = 1ULL << 17
+    M_SIZE = 1ULL << 17,
+    M_SESSION_TIMEOUT = 1ULL << 18
 };
 
 #define PW_MASK (M_PASSWORD | M_PASSEVAL | M_PASSFILE | M_PASSSTDIN)
@@ -144,12 +150,14 @@ typedef struct {
     uint16_t *slots; /* optional hash index, 1-based offsets into items */
 } address_list;
 
+typedef struct multipart multipart;
 typedef struct message_input message_input;
 
 typedef struct {
     header_field *items;
     size_t count;
     message_input *input;
+    multipart *mixed;
     address_list recipients;
     char *sender;
     char *headers;
@@ -171,6 +179,8 @@ typedef struct {
     size_t pos_count;
     int mode_arg; /* MODE_AUTO, MODE_SENDMAIL, or MODE_COMPOSE */
 
+    const char *attachments[MAX_ATTACHMENTS]; /* borrowed from argv */
+    size_t attachment_count;
     bool has_body;
     char *body;
     bool has_body_file;
@@ -192,13 +202,15 @@ void sb_appendf(strbuf *sb, const char *fmt, ...);
 void sb_free(strbuf *sb);
 char *trim_inplace(char *s);
 int64_t now_ms(void);
+int random_id(char out[33]);
 int wait_fd(int fd, short events, int64_t deadline_ms);
 char *b64_encode(const unsigned char *src, size_t len);
 
 /* transport.c */
 int transport_write(connection *c, const unsigned char *data, size_t len);
 ssize_t transport_read(connection *c);
-int tcp_connect(const char *host, const char *port, int timeout_ms, bool check);
+void check_stage(connection *c, const char *stage);
+int tcp_connect(const char *host, const char *port, connection *c);
 void tls_free(tls_session *ts);
 int enable_tls(connection *c, tls_session *ts, const settings_t *s);
 /* cli.c */
@@ -229,6 +241,13 @@ int input_headers(message_input *in, strbuf *headers);
 const char *input_chunk(const message_input *in);
 int input_next(message_input *in);
 void input_free(message_input *in);
+
+/* mime.c */
+int mime_prepare(message_t *m, const cli_opts *cli, size_t limit, strbuf *headers);
+int mime_finish_headers(message_t *m);
+size_t mime_body_limit(const multipart *mixed);
+int mime_send(connection *c, multipart *mixed, unsigned char *buf, size_t cap, size_t used);
+void mime_free(multipart *mixed);
 
 /* message.c */
 void message_free(message_t *m);

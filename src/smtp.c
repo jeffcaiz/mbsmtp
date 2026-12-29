@@ -288,6 +288,7 @@ static int write_data(connection *c, const message_t *m)
         memcpy(buf, m->headers, n);
     }
     bool start = true;
+    size_t remaining = m->mixed ? mime_body_limit(m->mixed) : SIZE_MAX;
     for (;;) {
         const char *p = input_chunk(m->input);
         for (; *p; p++) {
@@ -296,6 +297,13 @@ static int write_data(connection *c, const message_t *m)
                     return -1;
                 n = 0;
             }
+            /* The multipart budget counts CRLF, excluding SMTP transparency. */
+            size_t width = *p == '\n' ? 2 : 1;
+            if (width > remaining) {
+                c->status = EX_DATAERR;
+                return failf("encoded multipart message exceeds max_size");
+            }
+            remaining -= width;
             if (start && *p == '.')
                 buf[n++] = '.';
             if (*p == '\n')
@@ -312,6 +320,8 @@ static int write_data(connection *c, const message_t *m)
         if (!*input_chunk(m->input))
             break;
     }
+    if (m->mixed)
+        return mime_send(c, m->mixed, buf, sizeof(buf), n);
     if (!start) {
         buf[n++] = '\r';
         buf[n++] = '\n';
@@ -352,15 +362,44 @@ done:
     return rc;
 }
 
-static int start_tls(connection *c, tls_session *ts, const settings_t *s, bool check)
+/* mbsmtp handles a single transaction per process. The watchdog also covers
+ * blocking resolver calls and reads from a stalled body producer. Only
+ * async-signal-safe operations may be used here. */
+static volatile sig_atomic_t accepted;
+
+static void session_expired(int signo)
 {
+    (void)signo;
+    if (accepted)
+        _exit(EX_OK);
+    static const char message[] = "mbsmtp: SMTP session timed out\n";
+    ssize_t ignored = write(STDERR_FILENO, message, sizeof(message) - 1);
+    (void)ignored;
+    _exit(EX_TEMPFAIL);
+}
+
+static int arm_watchdog(unsigned seconds)
+{
+    struct sigaction sa = {.sa_handler = session_expired};
+    sigemptyset(&sa.sa_mask);
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGALRM);
+    if (sigaction(SIGALRM, &sa, NULL) < 0 || sigprocmask(SIG_UNBLOCK, &signals, NULL) < 0)
+        return failf("cannot enable session timeout: %s", strerror(errno));
+    alarm(seconds);
+    return 0;
+}
+
+static int start_tls(connection *c, tls_session *ts, const settings_t *s)
+{
+    check_stage(c, s->tls_starttls ? "STARTTLS" : "Implicit TLS");
     if (enable_tls(c, ts, s) < 0)
         return -1;
-    if (check) {
-        puts(s->tls_starttls ? "[OK] STARTTLS" : "[OK] Implicit TLS");
+    check_stage(c, NULL);
+    if (c->check)
         puts(s->tls_certcheck ? "[OK] Certificate and hostname"
                               : "[SKIP] Certificate verification disabled");
-    }
     return 0;
 }
 
@@ -369,58 +408,81 @@ static int negotiate(connection *c, tls_session *ts, const settings_t *s, const 
 {
     smtp_reply rep = {0};
     bool verbose = cli->verbose;
-    if (s->tls_on && !s->tls_starttls && start_tls(c, ts, s, cli->check) < 0)
+    if (s->tls_on && !s->tls_starttls && start_tls(c, ts, s) < 0)
         return -1;
+    check_stage(c, "SMTP greeting");
     bool ok = smtp_read_reply(c, &rep, verbose) == 0 && expect_code(c, &rep, 220, 0);
     smtp_reply_free(&rep);
-    if (!ok || ehlo(c, s->domain, caps, verbose) < 0)
+    if (!ok)
         return -1;
-    if (cli->check)
-        puts("[OK] SMTP greeting and EHLO");
+    check_stage(c, "EHLO");
+    if (ehlo(c, s->domain, caps, verbose) < 0)
+        return -1;
     if (s->tls_on && s->tls_starttls) {
+        check_stage(c, "STARTTLS request");
         ok = smtp_cmd(c, &rep, verbose, false, "STARTTLS") == 0 && expect_code(c, &rep, 220, 0);
         smtp_reply_free(&rep);
         if (!ok)
             return -1;
         if (c->rstart != c->rend)
             return failf("unexpected plaintext data after STARTTLS response");
-        if (start_tls(c, ts, s, cli->check) < 0 || ehlo(c, s->domain, caps, verbose) < 0)
+        if (start_tls(c, ts, s) < 0)
+            return -1;
+        check_stage(c, "EHLO after TLS");
+        if (ehlo(c, s->domain, caps, verbose) < 0)
             return -1;
     }
-    if (s->auth && authenticate(c, s->auth, s->user, pass, caps, verbose) < 0)
-        return -1;
-    if (cli->check)
-        puts(s->auth ? "[OK] Authentication" : "[SKIP] Authentication disabled");
+    if (s->auth) {
+        check_stage(c, "Authentication");
+        if (authenticate(c, s->auth, s->user, pass, caps, verbose) < 0)
+            return -1;
+    }
+    check_stage(c, NULL);
+    if (c->check && !s->auth)
+        puts("[SKIP] Authentication disabled");
     return 0;
 }
 
 int smtp_run(const settings_t *s, const cli_opts *cli, const message_t *m, const char *pass)
 {
-    connection conn = {.status = EX_TEMPFAIL, .io_timeout_ms = (int)(s->timeout_sec * 1000)};
+    connection conn = {
+        .status = EX_TEMPFAIL, .io_timeout_ms = (int)(s->timeout_sec * 1000), .check = cli->check};
     tls_session ts = {0};
     capabilities caps = {0};
-    if (cli->check)
+    if (cli->check) {
         printf("server %s:%s (%s)\n", s->host, s->port, security_name(s));
-    conn.fd = tcp_connect(s->host, s->port, conn.io_timeout_ms, cli->check);
-    if (conn.fd < 0)
-        return EX_TEMPFAIL;
-    if (cli->check)
-        puts("[OK] TCP connection");
-    int rc = negotiate(&conn, &ts, s, cli, &caps, pass);
+        fflush(stdout);
+    }
+    int64_t started = now_ms();
+    if (s->session_timeout && arm_watchdog((unsigned)s->session_timeout) < 0)
+        return EX_OSERR;
+    conn.fd = tcp_connect(s->host, s->port, &conn);
+    int rc = conn.fd < 0 ? -1 : negotiate(&conn, &ts, s, cli, &caps, pass);
     if (!rc && !cli->check)
         rc = send_email(&conn, m, &caps, cli->verbose);
     if (!rc) {
-        /* A failed QUIT cannot undo a successful DATA reply. */
+        /* QUIT cannot undo a successful DATA reply, even on timeout. */
+        accepted = 1;
+        if (cli->check) {
+            printf("Connection check successful. No mail sent. Total: %lld ms\n",
+                   (long long)(now_ms() - started));
+            fflush(stdout);
+        }
         smtp_reply rep = {0};
         (void)smtp_cmd(&conn, &rep, cli->verbose, false, "QUIT");
         smtp_reply_free(&rep);
-        if (cli->check)
-            puts("Connection check successful. No mail sent.");
+    } else if (conn.check && conn.stage) {
+        printf("[FAIL] %s (%lld ms), total %lld ms\n", conn.stage,
+               (long long)(now_ms() - conn.stage_start), (long long)(now_ms() - started));
     }
     if (conn.use_tls) {
-        mbedtls_ssl_close_notify(&ts.ssl);
+        if (!rc)
+            mbedtls_ssl_close_notify(&ts.ssl);
         tls_free(&ts);
     }
-    close(conn.fd);
+    if (conn.fd >= 0)
+        close(conn.fd);
+    if (s->session_timeout)
+        alarm(0);
     return rc ? conn.status : EX_OK;
 }

@@ -155,3 +155,18 @@ char *b64_encode(const unsigned char *src, size_t len)
     out[olen] = '\0';
     return (char *)out;
 }
+
+int random_id(char out[33])
+{
+    unsigned char id[16];
+    FILE *rng = fopen("/dev/urandom", "rb");
+    if (!rng || fread(id, 1, sizeof(id), rng) != sizeof(id)) {
+        if (rng)
+            fclose(rng);
+        return failf("cannot read random bytes");
+    }
+    fclose(rng);
+    for (size_t i = 0; i < sizeof(id); i++)
+        snprintf(out + 2 * i, 3, "%02x", (unsigned)id[i]);
+    return 0;
+}

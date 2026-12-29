@@ -47,6 +47,7 @@ static void settings_copy(settings_t *dst, const settings_t *src)
 {
     settings_free(dst);
     dst->timeout_sec = src->timeout_sec;
+    dst->session_timeout = src->session_timeout;
     dst->allow_insecure_auth = src->allow_insecure_auth;
     dst->submission_port = src->submission_port;
     dst->max_size = src->max_size;
@@ -80,6 +81,8 @@ static void overlay_settings(settings_t *dst, const settings_t *src, uint64_t ma
         set_str(&dst->tls_trust_file, src->tls_trust_file);
     if (mask & M_HOST_OVERRIDE)
         set_str(&dst->tls_host_override, src->tls_host_override);
+    if (mask & M_SESSION_TIMEOUT)
+        dst->session_timeout = src->session_timeout;
     if (mask & M_TIMEOUT)
         dst->timeout_sec = src->timeout_sec;
     if (mask & M_INSECURE)
@@ -220,6 +223,10 @@ int apply_setting(settings_t *s, const char *key, const char *val, bool has_arg,
     } else if (strcmp(key, "tls_host_override") == 0) {
         set_str(&s->tls_host_override, (has_arg && *val) ? val : NULL);
         bit = M_HOST_OVERRIDE;
+    } else if (!strcmp(key, "session_timeout")) {
+        if (!has_arg || parse_positive_long(val, 0, MAX_TIMEOUT_SEC, &s->session_timeout) < 0)
+            return -1;
+        bit = M_SESSION_TIMEOUT;
     } else if (strcmp(key, "timeout") == 0) {
         if (has_arg && val && strcmp(val, "off") == 0) {
             failf("timeout 'off' is not supported (use 1-%d seconds)", MAX_TIMEOUT_SEC);
@@ -606,6 +613,7 @@ void show_settings(const settings_t *s, int mode)
         puts("warning certificate verification disabled");
     printf("host %s\nport %s\ntls %s\ntls_starttls %s\n", s->host, s->port,
            s->tls_on ? "on" : "off", s->tls_starttls ? "on" : "off");
+    printf("session_timeout %ld\n", s->session_timeout);
     printf("tls_trust_file %s\ntls_certcheck %s\ntimeout %ld\ndomain %s\n",
            s->tls_trust_file ? s->tls_trust_file : "system", s->tls_certcheck ? "on" : "off",
            s->timeout_sec, s->domain);

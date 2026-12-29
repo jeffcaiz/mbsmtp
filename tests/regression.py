@@ -49,7 +49,9 @@ class Regression(unittest.TestCase):
         sock.settimeout(4)
         stream = None
         try:
-            if slow:
+            if slow == "stages":
+                time.sleep(.55)
+            elif slow:
                 for _ in range(4):
                     sock.sendall(b"220-more\r\n")
                     time.sleep(.4)
@@ -63,6 +65,8 @@ class Regression(unittest.TestCase):
                 verb = line.split()[0]
                 reply = b"250 ok"
                 if verb == b"EHLO":
+                    if slow == "stages":
+                        time.sleep(.65)
                     reply = b"250-test\r\n250-8BITMIME\r\n250 " + auth
                 elif verb == b"STARTTLS":
                     sock.sendall(b"220 go\r\n")
@@ -93,6 +97,8 @@ class Regression(unittest.TestCase):
                     else:
                         return  # client aborted DATA
                 elif verb == b"QUIT":
+                    if quit_drop == "stall":
+                        time.sleep(1.4)
                     if not quit_drop:
                         sock.sendall(b"221 bye\r\n")
                     return
@@ -121,8 +127,95 @@ class Regression(unittest.TestCase):
             server.result()
             return p
 
+    def test_native_attachments(self):
+        from email.parser import BytesParser
+        from email.policy import SMTP
+        files = [
+            ("daily report.CSV", "text/csv", b"a,b\r\n1,2\r\n"),
+            ("日志报告-网络统计-一月.bin", "application/octet-stream", bytes(range(256))*257),
+            ('notes"1.txt', "text/plain", b""),
+            ("a.png", "image/png", b"\x89PNG\0"),
+        ]
+        args = []
+        for name, _, payload in files:
+            path = ROOT / name
+            path.write_bytes(payload)
+            args.extend(["--attach", path])
+        self.smtp(*args, "--body-file=-", "root", mode="starttls", data=b"hello\nworld\n")
+        msg = BytesParser(policy=SMTP).parsebytes(self.message)
+        self.assertTrue(self.complete)
+        self.assertFalse(msg.defects)
+        self.assertEqual(msg.get_content_type(), "multipart/mixed")
+        self.assertEqual(msg.get_body().get_payload(decode=True), b"hello\r\nworld\r\n")
+        parts = list(msg.iter_attachments())
+        self.assertEqual(len(parts), len(files))
+        for part, (name, kind, payload) in zip(parts, files):
+            self.assertEqual(part.get_filename(), name)
+            self.assertEqual(part.get_content_type(), kind)
+            self.assertEqual(part.get_payload(decode=True), payload)
+            self.assertFalse(part.defects)
+            self.assertTrue(all(len(line)<=76 for line in part.get_payload().splitlines()))
+        self.assertNotIn(str(ROOT).encode(), self.message)
+
+    def test_attachment_limit(self):
+        path = ROOT / "report.zip"
+        path.write_bytes(b"X" * 5700)
+        args = ["--attach", path, "root"]
+        self.smtp(*args)
+        exact = len(self.message)
+        self.smtp(*args, f"--max-size={exact}")
+        self.assertTrue(self.complete)
+        self.invoke(HOST, *args, f"--max-size={exact-1}", code=65)
+        self.invoke(HOST, *args, "--attach", path, f"--max-size={exact}", code=65)
+        self.invoke(HOST, *args, "--body=abc", f"--max-size={exact+2}", code=65)
+        self.smtp(*args, "--body-file=-", f"--max-size={exact+3}", data=b"\n\n", code=65)
+        self.assertFalse(self.complete)
+
+    def test_attachment_errors(self):
+        path = ROOT / "report.dat"
+        path.write_bytes(b"\0" * 500)
+        for name in (ROOT, ROOT/"missing", "/dev/null"):
+            self.invoke(HOST, "--attach", name, "root", code=66)
+        self.invoke(HOST, "--attach=bad\nname", "root", code=65)
+        self.invoke(HOST, "--attach=-", "root", code=64)
+        self.invoke(HOST, "--attach", path, "-t", code=64)
+        self.invoke(HOST, "--attach", path, "--mode=sendmail", code=64)
+        self.invoke(HOST, "--attach", path, "--check", code=64)
+        self.invoke(HOST, *(["--attach", path] * 17), "root", code=64)
+        self.smtp("--attach", path, "root", truncate=path, code=74)
+        self.assertFalse(self.complete)
+        self.assertNotIn(b"QUIT", self.commands)
+
+    def test_session_timeout(self):
+        p = self.smtp("--check", "--timeout=4", "--session-timeout=1", slow=True, code=75)
+        self.assertIn(b"session timed out", p.stderr)
+        self.invoke(HOST, "--session-timeout=-1", "-P", code=64)
+        USER.write_text("defaults\nsession_timeout 12\naccount default\nhost x\n")
+        self.assertIn(b"session_timeout 12\n", self.invoke("-P").stdout)
+        self.assertIn(b"session_timeout 0\n", self.invoke("-P", "--session-timeout=0").stdout)
+
+    def test_deadline_across_stages(self):
+        p = self.smtp("--check", "--timeout=3", "--session-timeout=1", slow="stages", code=75)
+        self.assertIn(b"session timed out", p.stderr)
+        self.assertIn(b"[OK] SMTP greeting", p.stdout)
+        self.assertNotIn(b"[OK] EHLO", p.stdout)
+
+    def test_quit_deadline(self):
+        self.smtp("--body=x", "root", "--session-timeout=1", quit_drop="stall")
+        self.assertTrue(self.complete)
+
+    def test_check_timings(self):
+        p = self.smtp("--check", "--user=test", "--password=secret", mode="starttls")
+        for step in ("DNS resolution", "TCP connection", "SMTP greeting", "EHLO",
+                     "STARTTLS request", "STARTTLS", "EHLO after TLS", "Authentication"):
+            self.assertRegex(p.stdout.decode(), rf"\[OK\] {step} \(\d+ ms\)")
+        self.assertRegex(p.stdout, rb"Total: \d+ ms")
+        p = self.smtp("--check", *AUTH, result=b"535 denied", code=77)
+        self.assertIn(b"[FAIL] Authentication", p.stdout)
+
+
     def test_version(self):
-        self.assertEqual(self.invoke("--version").stdout, b"mbsmtp 0.5.0\n")
+        self.assertEqual(self.invoke("--version").stdout, b"mbsmtp 0.6.0\n")
 
     def test_ports(self):
         for flags, port in [([], 25), (["--starttls"], 587), (["--tls"], 25),

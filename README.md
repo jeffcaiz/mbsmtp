@@ -1,6 +1,6 @@
 # mbsmtp
 
-**0.5.0 · SMTP delivery for OpenWrt and embedded Linux**
+**0.6.0 · SMTP delivery for OpenWrt and embedded Linux**
 
 Use `mbsmtp` for router alerts, cron reports and applications that invoke
 `sendmail`. One process submits one message to a relay, reports a sysexits
@@ -32,7 +32,10 @@ mbsmtp --subject="WAN recovered" --body="Link is up" ops@example.com
   and disabled certificate verification. It never connects, reads the message
   or runs a password command. A successful preview can still show a policy warning.
 - `--check` tests name resolution, TCP, SMTP greeting, EHLO, configured TLS
-  and configured AUTH. It uses real credentials when authentication is enabled.
+  and configured AUTH. Each completed stage shows its elapsed milliseconds.
+  TLS timing includes certificate verification. Total time ends after negotiation
+  and optional authentication, before QUIT. The check uses real credentials
+  when authentication is enabled.
   No MAIL, RCPT or DATA is sent. Success confirms the connection and configured
   login only. Relay permissions and final delivery require a real message.
   Use `mbsmtp --check -a work` to test a named account or
@@ -53,7 +56,8 @@ It offers two message modes:
   calling `msmtp` or `sendmail` work unchanged.
 - **`compose` mode**: direct command-line sending — builds a plain-text message
   from `--subject` / `--body` (or `--body-file`) and `--to` / positional
-  recipients without reading the message from stdin.
+  recipients. Repeat `--attach=FILE` to add files. Only `--body-file=-` reads
+  the message body from stdin.
 
 It supports TLS (implicit SMTPS and STARTTLS) as well as **plaintext SMTP**
 (e.g. port 25 internal relays); TLS is optional, not mandatory.
@@ -83,9 +87,8 @@ It supports TLS (implicit SMTPS and STARTTLS) as well as **plaintext SMTP**
 
 - Authentication is **PLAIN and LOGIN only** — no CRAM-MD5, EXTERNAL, OAuth2
   (`XOAUTH2`/`OAUTHBEARER`), SCRAM, GSSAPI, NTLM, or DIGEST-MD5.
-- Does not build attachments or multipart MIME itself (`compose` mode produces
-  a single `text/plain` body). Pre-encoded MIME supplied on stdin in `sendmail`
-  mode is forwarded unchanged.
+- Compose supports plain text and file attachments. For HTML, inline images or
+  custom multipart structures, supply a complete MIME message in sendmail mode.
 - No queue scripts, retries on temporary failures, or daemon/server mode
   (`-bs` and `msmtpd` are unsupported).
 - No `--configure` (SRV auto-discovery), `--rmqs`, LMTP, SOCKS5 proxy, Unix
@@ -99,17 +102,17 @@ Choose the message mode explicitly with `--mode=sendmail` or `--mode=compose`:
 
 1. **`sendmail` symlink wins (`argv[0]` basename is exactly `sendmail`)**:
    mode is hard-locked to `sendmail`. Passing `--mode=compose` or compose-only
-   options (`--subject`, `--body`, `--body-file`, `--to`) fails with exit 64.
+   options (`--subject`, `--body`, `--body-file`, `--attach`, `--to`) fails with exit 64.
 2. **Explicit `--mode`** (when not forced by a `sendmail` symlink) decides:
    - `--mode=sendmail` rejects compose-only options (64).
    - `--mode=compose` rejects `-t` and `--read-envelope-from` (64), because
      those extract values from stdin headers.
 3. **Automatic detection** (neither symlink `sendmail` nor `--mode`):
-   - If `--body` **or** `--body-file` is present → `compose`.
+   - If any of `--body`, `--body-file`, `--attach` is present → `compose`.
    - Otherwise → `sendmail` (reads message from stdin).
 
 Because `--subject` and `--to` alone do not trigger `compose`, passing them
-without `--body`/`--body-file` or `--mode=compose` gives a clear usage error (64).
+without `--body`, `--body-file`, `--attach` or `--mode=compose` gives a clear usage error (64).
 
 In `compose` mode, stdin is **never read for the message** — unless you
 explicitly pass `--body-file=-`. Running an interactive compose command will
@@ -245,7 +248,7 @@ configuration files are errors. Only missing optional files are skipped.
 Syntax: `#` comments, blank lines, `key argument` (optionally double-quoted) or
 `key=value`. Boolean values accept `on`/`off` (bare key = `on`). Supported keys:
 `defaults`, `account <name> [:<parent>]`, `host`, `port`, `security`,
-`allow_insecure_auth`, `max_size`, `timeout` (seconds
+`allow_insecure_auth`, `max_size`, `session_timeout` (0–86400 seconds), `timeout` (seconds
 1–86400), `domain` (EHLO argument), `tls`, `tls_starttls`, `tls_trust_file` (path
 or `system`), `tls_certcheck`, `tls_host_override`, `auth` (`on`/`off`/`plain`/`login`),
 `user`, `password`, `passwordeval`, `password_file`, `password_stdin`, `from`
@@ -282,8 +285,8 @@ configured via `--host`, `-a`, or config.
   - Recipients: `-t` adds `To:`/`Cc:`/`Bcc:` addresses (folding, `Name <addr>`,
     and quoted commas handled) on top of positional recipients.
 - `compose` mode: builds `Subject` (RFC 2047 for UTF-8), `To`, `From`,
-  `Content-Type: text/plain; charset=utf-8`, and `text/plain` body; uses the same
-  CRLF/dot-stuffing, auto `Date`/`Message-ID`, and SMTP state machine.
+  and a UTF-8 plain-text body. With attachments the top level is
+  `multipart/mixed` and the first part contains the body.
 - Envelope sender priority (both modes): CLI `-f`/`--from` > explicit
   `--read-envelope-from` > config `from` (with
   `%F` substitution) > `From:` header (sendmail mode) > `EMAIL` env > `USER@domain`.
@@ -292,12 +295,14 @@ configured via `--host`, `-a`, or config.
 
 ### Large reports and attachments
 
-For log excerpts, periodic reports or command output, stream plain text directly
-into the body. For a file attachment, have the upstream application build a
-complete MIME message with a Content-Disposition header and Base64-encoded
-binary parts. Send that message through stdin. There is no `--attach` flag.
+Use `--body-file` to put a report in the message and `--attach` for files the
+recipient can save separately. An attachment alone selects compose mode with
+an empty text part. The examples assume a configured default account.
 
 ```sh
+mbsmtp --subject="Daily report" --body="Report and logs attached." \
+  --attach=report.csv --attach=/tmp/router.log --session-timeout=120 ops@example.com
+
 # Plain text inside the message
 mbsmtp --subject="Daily report" --body-file=report.txt ops@example.com
 logread | mbsmtp --subject="Router log" --body-file=- ops@example.com
@@ -305,6 +310,14 @@ logread | mbsmtp --subject="Router log" --body-file=- ops@example.com
 # Already assembled multipart message, including To and MIME headers
 mbsmtp -t < report-with-attachment.eml
 ```
+
+Repeat `--attach` up to 16 times. Use stable regular files with UTF-8 names.
+The client opens all attachments before connecting and sends them in argument
+order. Only the basename is transmitted. Long and non-ASCII names use RFC 2231.
+Common extensions select a MIME type, with `application/octet-stream` as the
+fallback. Binary data is Base64 encoded in 76-character lines while sending.
+There is no temporary copy. Reading attachments from stdin or FIFOs is
+unsupported. Changing files during delivery may cause the transfer to abort.
 
 Use finite inputs. A live log tail that never closes keeps the SMTP transaction
 open. EOF on a pipe ends the message even if the producer failed. If partial
@@ -320,7 +333,12 @@ completed file. The sendmail input limit includes encoded attachment bytes.
   The client has no automatic retry. A disconnect after DATA and before the
   final reply leaves delivery uncertain.
 - `--max-size=BYTES` or `max_size` limits input to 1–33554432 bytes (default
-  32 MiB). This counts the full sendmail input or just the compose body.
+  32 MiB). For sendmail this counts the original input. For plain compose it
+  counts the source body. For compose with attachments it counts the entire
+  generated MIME message, including headers, CRLF, boundaries and Base64,
+  excluding SMTP dot-stuffing and the final dot. Allow about 37% extra for
+  encoded attachment bytes, plus the text and headers. The relay may impose
+  a smaller limit.
   Use a lower value such as `max_size 1048576` for small router alerts.
   Headers are limited to 256 KiB and 1024 fields. Up to 1024 distinct
   recipients are accepted.
@@ -344,11 +362,11 @@ DATA (a subsequent `QUIT` failure does not change delivery status).
 | --- | --- | --- |
 | 0 | `EX_OK` | Delivered |
 | 64 | `EX_USAGE` | Bad option, invalid `--mode`, or flag/mode conflict |
-| 65 | `EX_DATAERR` | Malformed headers, NUL bytes, or bad body input |
-| 66 | `EX_NOINPUT` | Missing `-C` config file, password file, or `--body-file` |
+| 65 | `EX_DATAERR` | Malformed headers, NUL in text, invalid filename or size limit exceeded |
+| 66 | `EX_NOINPUT` | Missing config, password or body file, or unavailable attachment |
 | 67 | `EX_NOUSER` | No recipients, or invalid recipient/sender address |
 | 69 | `EX_UNAVAILABLE` | SMTP 5xx permanent failure or TLS/certificate failure |
-| 74 | `EX_IOERR` | Message read error or input file shrank during reading |
+| 74 | `EX_IOERR` | Message read failure, truncated input or attachment size mismatch |
 | 75 | `EX_TEMPFAIL` | Network/timeout failure or SMTP 4xx temporary failure |
 | 77 | `EX_NOPERM` | SMTP authentication rejected |
 | 78 | `EX_CONFIG` | Config error, missing account/host, or missing password |
@@ -361,8 +379,14 @@ DATA (a subsequent `QUIT` failure does not change delivery status).
 - `-v` / `--verbose` (and `-d`/`--debug`) redact credentials in SMTP logs.
 - `--timeout` takes positive integer seconds (1–86400, default 30); `off` is
   unsupported. The timeout covers TCP connect, TLS handshake, each write and
-  each complete SMTP reply, including multiline replies. It is not an overall
-  deadline. Resolver and stdin waits are separate.
+  each complete SMTP reply, including multiline replies.
+- `--session-timeout=SECONDS` (config `session_timeout`) adds a single deadline
+  from DNS lookup through QUIT, including waits for additional input during
+  DATA. Use 1–86400 seconds or 0 to disable it (default). Initial input,
+  header parsing and credential lookup happen before this clock starts.
+  Expiry returns 75 unless the relay has already acknowledged the message
+  or the connection check has completed. A timeout waiting for the final
+  DATA reply leaves delivery uncertain. Check before retrying.
 
 ## Dependencies
 
@@ -394,7 +418,7 @@ three targets before building either package format.
 The entry point in `src/main.c` coordinates CLI parsing, configuration,
 message preparation, credential lookup and SMTP delivery. `src/address.c`
 handles mailbox lists, `src/input.c` streams and normalizes input,
-`src/message.c` parses and builds headers,
+`src/message.c` parses and builds headers, `src/mime.c` streams attachments,
 `src/smtp.c` owns the SMTP conversation and `src/transport.c` owns TCP/TLS.
 
 ## Build OpenWrt packages
@@ -436,12 +460,12 @@ ls dist/
 
 ```sh
 # OpenWrt 25.x (apk):
-apk add --allow-untrusted ./mbsmtp-[0-9]*-openwrt25.12.7.apk
-apk add --allow-untrusted ./mbsmtp-mta-*-openwrt25.12.7.apk   # optional sendmail links
+apk add --allow-untrusted ./mbsmtp-0.6.0-*-openwrt25.12.7.apk
+apk add --allow-untrusted ./mbsmtp-mta-0.6.0-*-openwrt25.12.7.apk   # optional sendmail links
 
 # OpenWrt 24.x (opkg):
-opkg install ./mbsmtp_*-openwrt24.10.8.ipk
-opkg install ./mbsmtp-mta_*-openwrt24.10.8.ipk
+opkg install ./mbsmtp_0.6.0-*-openwrt24.10.8.ipk
+opkg install ./mbsmtp-mta_0.6.0-*-openwrt24.10.8.ipk
 
 # Configure /etc/mbsmtprc; sendmail callers work unchanged:
 printf 'From: sender@example.com\nTo: admin@example.com\nSubject: test\n\nhello\n' |
